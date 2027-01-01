@@ -22,6 +22,7 @@ const Repository = struct {
     lines_changed: u32,
     views: u32,
     private: bool,
+    fork: bool = false,
 
     pub fn deinit(self: @This(), allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -112,16 +113,31 @@ const Language = struct {
     }
 };
 
+pub fn isExternal(repo_name: []const u8, user: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, repo_name, '/')) |slash| {
+        return !std.ascii.eqlIgnoreCase(repo_name[0..slash], user);
+    }
+    return false;
+}
+
 pub fn init(
     client: *HttpClient,
     allocator: std.mem.Allocator,
     io: std.Io,
     max_retries: ?usize,
+    exclude_external: bool,
+    exclude_forks: bool,
 ) !Statistics {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var self: Statistics = try getRepos(allocator, &arena, client);
+    var self: Statistics = try getRepos(
+        allocator,
+        &arena,
+        client,
+        exclude_external,
+        exclude_forks,
+    );
     errdefer self.deinit(allocator);
     try self.getLinesChanged(&arena, io, client, max_retries);
     return self;
@@ -240,6 +256,8 @@ fn getReposByYear(
         result: *Statistics,
         seen: *std.StringHashMap(bool),
         repositories: *std.ArrayList(Repository),
+        exclude_external: bool,
+        exclude_forks: bool,
     },
     year: usize,
     start_month: usize,
@@ -264,6 +282,7 @@ fn getReposByYear(
         \\          stargazerCount
         \\          forkCount
         \\          isPrivate
+        \\          isFork
         \\          languages(
         \\              first: 100,
         \\              orderBy: { direction: DESC, field: SIZE }
@@ -320,6 +339,7 @@ fn getReposByYear(
                         stargazerCount: u32,
                         forkCount: u32,
                         isPrivate: bool,
+                        isFork: bool,
                         languages: ?struct {
                             edges: ?[]struct {
                                 size: u32,
@@ -386,11 +406,21 @@ fn getReposByYear(
             );
             continue;
         }
+        if ((context.exclude_external and isExternal(raw_repo.nameWithOwner, context.user)) or
+            (context.exclude_forks and raw_repo.isFork))
+        {
+            std.log.debug(
+                "Skipping {s} (external or fork)",
+                .{raw_repo.nameWithOwner},
+            );
+            continue;
+        }
         var repository = Repository{
             .name = try context.allocator.dupe(u8, raw_repo.nameWithOwner),
             .stars = raw_repo.stargazerCount,
             .forks = raw_repo.forkCount,
             .private = raw_repo.isPrivate,
+            .fork = raw_repo.isFork,
             .languages = null,
             .views = 0,
             .lines_changed = 0,
@@ -475,6 +505,8 @@ fn getRepos(
     allocator: std.mem.Allocator,
     arena: *std.heap.ArenaAllocator,
     client: *HttpClient,
+    exclude_external: bool,
+    exclude_forks: bool,
 ) !Statistics {
     var result: Statistics = .{
         .user = undefined,
@@ -530,6 +562,8 @@ fn getRepos(
             .result = &result,
             .seen = &seen,
             .repositories = &repositories,
+            .exclude_external = exclude_external,
+            .exclude_forks = exclude_forks,
         }, year, 0, 12);
     }
 
